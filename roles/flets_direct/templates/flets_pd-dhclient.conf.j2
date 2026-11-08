@@ -20,6 +20,6 @@ request dhcp6.name-servers, dhcp6.domain-search, dhcp6.sip-servers-addresses,
 # i.e. the enterprise number and the HGW's WAN MAC as the HGW itself sends
 # them; without it the Reply to a Solicit/Request lacks SIP and SNTP too
 # (2026-11-01). ISC dhclient knows no dhcp6.vendor-class, so define it.
-{% set ent = '%08x' % (flets_direct_line.vendor_enterprise | default(210)) %}
+{% set ent = '%08x' % (flets_direct_line.vendor_enterprise | default(210) | int) %}
 option dhcp6.vendor-class code 16 = string;
 send dhcp6.vendor-class {{ ent[0:2] }}:{{ ent[2:4] }}:{{ ent[4:6] }}:{{ ent[6:8] }}:00:06:{{ flets_direct_line.hgw_mac }};
