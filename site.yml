@@ -1,0 +1,7 @@
+---
+# ansible-lint -> --syntax-check -> --check --diff -> human approval -> apply
+- name: Configure the FreeBSD Hikari Denwa bridge
+  hosts: denwa_bridge
+  become: true
+  roles:
+    - role: flets_direct

@@ -1,0 +1,23 @@
+---
+- name: Restart the passthrough
+  ansible.builtin.service:
+    name: flets_passthrough
+    state: restarted
+
+- name: Restart the PD client
+  ansible.builtin.service:
+    name: flets_pd
+    state: restarted
+
+- name: Restart rtadvd
+  ansible.builtin.service:
+    name: rtadvd
+    state: restarted
+
+# Restarting matters for rc.conf changes (kea_fib). kea-dhcp6.conf is
+# rendered by flets_pd's apply, which also starts Kea when it is not running
+# yet; on a fresh host that may come after this handler, so a missing
+# configuration is nothing to restart.
+- name: Restart Kea
+  ansible.builtin.shell: "if [ -s {{ flets_direct_kea_conf }} ]; then service kea restart; fi"
+  changed_when: true

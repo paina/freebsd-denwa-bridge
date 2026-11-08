@@ -1,0 +1,27 @@
+---
+all:
+  children:
+    denwa_bridge:
+      hosts:
+        denwa-router:
+          # Documentation address only: replace with your management address.
+          ansible_host: 192.0.2.10
+          ansible_user: automation
+          ansible_python_interpreter: /usr/local/bin/python3
+          flets_direct_line:
+            onu_interface: igc1
+            hgw_interface: igc2
+            hgw_fib: 1
+            # Examples only. Read both from YOUR HGW's WAN side.
+            hgw_gateway: "fe80::ff:fe00:2"
+            hgw_mac: "02:00:00:00:00:02"
+            vendor_enterprise: 210
+            hgw_prefix_len: 60
+            # Optional expected values, not fixed assignments. A mismatch
+            # is logged, while the actual delegation/router is followed.
+            # pd_prefix: "2001:db8:1234:5600::/56"
+            # ngn_gateway: "fe80::1"
+            # Optional Kea reservation; not a client access restriction.
+            # hgw_duid: "00:03:00:01:02:00:00:00:00:02"
+            # Additional static options; do not duplicate learned options.
+            # kea_extra_options: []

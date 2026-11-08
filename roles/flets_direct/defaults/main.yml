@@ -1,0 +1,9 @@
+---
+# Define flets_direct_line in your inventory; see inventory.example.yml.
+# The ONU interface must already be in FIB 0, the HGW interface in hgw_fib.
+flets_direct_packages: [kea, isc-dhcp44-client]
+flets_direct_confdir: /usr/local/etc/flets_pd
+flets_direct_kea_conf: /usr/local/etc/kea/kea-dhcp6.conf
+flets_direct_kea_base: "{{ flets_direct_confdir }}/kea-dhcp6.base.json"
+flets_direct_keactrl_conf: /usr/local/etc/kea/keactrl.conf
+flets_direct_state: /var/db/flets_pd.state

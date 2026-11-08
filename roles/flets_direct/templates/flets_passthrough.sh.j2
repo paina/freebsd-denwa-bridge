@@ -1,0 +1,88 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# IPv4 and ARP pass at layer 2 between the ONU-facing and the HGW-facing
+# interface (ng_etf, by ethertype); everything else (IPv6) reaches the host
+# stack of both interfaces as usual. See README.md for the topology.
+#
+# PROVIDE: flets_passthrough
+# REQUIRE: netif
+# BEFORE: routing
+# KEYWORD: nojail
+
+. /etc/rc.subr
+
+name=flets_passthrough
+rcvar=flets_passthrough_enable
+desc="IPv4/ARP layer-2 passthrough between the ONU and the HGW"
+
+load_rc_config $name
+: "${flets_passthrough_enable:=NO}"
+: "${flets_passthrough_onu:=}"
+: "${flets_passthrough_hgw:=}"
+
+start_cmd="${name}_start"
+stop_cmd="${name}_stop"
+status_cmd="${name}_status"
+extra_commands="status"
+
+# netgraph names interfaces with "_" where the kernel has ".".
+ngname() { echo "$1" | tr . _; }
+
+flets_passthrough_start()
+{
+	local o h n i
+	if [ -z "$flets_passthrough_onu" ] || [ -z "$flets_passthrough_hgw" ]; then
+		err 1 "flets_passthrough_onu and flets_passthrough_hgw must be set"
+	fi
+	kldload -n ng_ether ng_etf || err 1 "cannot load ng_ether/ng_etf"
+	if ngctl info etf_onu: >/dev/null 2>&1; then
+		echo "${name} already running"
+		return 0
+	fi
+	o=$(ngname "$flets_passthrough_onu")
+	h=$(ngname "$flets_passthrough_hgw")
+	if ! { ngctl mkpeer "${o}:" etf lower downstream &&
+	ngctl name "${o}:lower" etf_onu &&
+	ngctl connect "${o}:" etf_onu: upper nomatch &&
+	ngctl mkpeer "${h}:" etf lower downstream &&
+	ngctl name "${h}:lower" etf_hgw &&
+	ngctl connect "${h}:" etf_hgw: upper nomatch &&
+	ngctl connect etf_onu: etf_hgw: ipv4 ipv4 &&
+	ngctl connect etf_onu: etf_hgw: arp arp; }; then
+		flets_passthrough_stop
+		err 1 "cannot build the netgraph"
+	fi
+	for n in etf_onu etf_hgw; do
+		ngctl msg "${n}:" setfilter '{ matchhook="ipv4" ethertype=0x0800 }'
+		ngctl msg "${n}:" setfilter '{ matchhook="arp" ethertype=0x0806 }'
+	done
+	for i in $o $h; do
+		ngctl msg "${i}:" setpromisc 1
+		ngctl msg "${i}:" setautosrc 0
+	done
+	echo "Starting ${name}: ${flets_passthrough_onu} <-> ${flets_passthrough_hgw} (IPv4, ARP)."
+}
+
+flets_passthrough_stop()
+{
+	local i
+	for i in $(ngname "$flets_passthrough_onu") $(ngname "$flets_passthrough_hgw"); do
+		ngctl msg "${i}:" setpromisc 0 >/dev/null 2>&1
+	done
+	ngctl shutdown etf_onu: >/dev/null 2>&1
+	ngctl shutdown etf_hgw: >/dev/null 2>&1
+	echo "Stopped ${name}."
+}
+
+flets_passthrough_status()
+{
+	if ngctl info etf_onu: >/dev/null 2>&1 && ngctl info etf_hgw: >/dev/null 2>&1; then
+		echo "${name} is running: ${flets_passthrough_onu} <-> ${flets_passthrough_hgw}"
+		ngctl show etf_onu:
+	else
+		echo "${name} is not running."
+		return 1
+	fi
+}
+
+run_rc_command "$1"

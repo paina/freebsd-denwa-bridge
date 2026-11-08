@@ -1,0 +1,60 @@
+#!/usr/local/bin/python3
+# {{ ansible_managed }}
+"""Render Kea's DHCPv6 configuration toward the HGW (README.md).
+
+    render BASE HGW_PREFIX [DNS] [SEARCH] [SNTP] [SIP] [ENTERPRISE VENDOR]
+
+BASE is the static part kept by Ansible. This adds the subnet's prefix, its
+PD pool (the whole prefix: the HGW is the only client), the prefix of a
+reservation if there is one, the four options the NGN hands this host and
+the HGW asks for (space-separated lists; an empty one is left out), and the
+vendor-specific information (option 17) the NGN hands out for the HGW:
+VENDOR is its sub-options as ISC dhclient prints them (colon-hex TLVs), each
+becoming an option definition and an always-sent binary option in Kea's
+space "vendor-ENTERPRISE", as the HGW needs them for the phone and the
+firmware check. The result goes to stdout; flets_pd's apply compares, checks
+and installs it.
+"""
+import ipaddress
+import json
+import sys
+
+base, hgw_prefix = sys.argv[1], sys.argv[2]
+dns, search, sntp, sip, enterprise, vendor = (sys.argv[3:9] + [""] * 6)[:6]
+
+with open(base) as f:
+    conf = json.load(f)
+net = ipaddress.ip_network(hgw_prefix)
+subnet = conf["Dhcp6"]["subnet6"][0]
+subnet["subnet"] = str(net)
+subnet["pd-pools"] = [
+    {"prefix": str(net.network_address), "prefix-len": net.prefixlen, "delegated-len": net.prefixlen}
+]
+for reservation in subnet.get("reservations", []):
+    reservation["prefixes"] = [str(net)]
+options = conf["Dhcp6"].setdefault("option-data", [])
+for name, value in (
+    ("dns-servers", dns), ("domain-search", search), ("sntp-servers", sntp), ("sip-server-addr", sip)
+):
+    items = [v.rstrip(".") for v in value.split()]
+    if items:
+        options.append({"name": name, "data": ", ".join(items)})
+if vendor and enterprise:
+    raw = bytes(int(x, 16) for x in vendor.split(":"))
+    subs, i = [], 0
+    while i + 4 <= len(raw):
+        code = int.from_bytes(raw[i:i + 2], "big")
+        length = int.from_bytes(raw[i + 2:i + 4], "big")
+        subs.append((code, raw[i + 4:i + 4 + length]))
+        i += 4 + length
+    space = f"vendor-{enterprise}"
+    conf["Dhcp6"].setdefault("option-def", []).extend(
+        {"name": f"ntt-{code}", "code": code, "type": "binary", "space": space} for code, _ in subs
+    )
+    options.append({"name": "vendor-opts", "data": str(enterprise), "always-send": True})
+    options.extend(
+        {"name": f"ntt-{code}", "space": space, "csv-format": False, "data": value.hex(), "always-send": True}
+        for code, value in subs
+    )
+json.dump(conf, sys.stdout, indent=2)
+print()
