@@ -64,7 +64,7 @@ NGN からの下りは FIB 0 で HGW に転送し，HGW からの上りは HGW �
 2. FreeBSD に Python 3 と sudo，SSH でログインして sudo できるユーザを用意します。Playbook は `kea` と `isc-dhcp44-client` をインストールするので，対象機自身のパッケージ取得経路・DNS も必要です。
 3. ONU 側と HGW 側の Ethernet インタフェースを用意します。物理 NIC でも VLAN でも構いません。VLAN・lagg・スイッチの設定はこの Playbook の対象外です。例では `igc1` / `igc2` を使い，管理 SSH は別のインタフェースで行います。
 4. [examples/rc.conf](examples/rc.conf)，[examples/loader.conf](examples/loader.conf)，[examples/sysctl.conf](examples/sysctl.conf) を参考に，既存設定へ必要な行を取り込み，再起動します。ファイル全体を上書きしないでください。既存の FIB を使っている場合は，HGW 用に空いている FIB を選び，`net.fibs` をそれ以上にします。
-5. HGW の **WAN 側** MAC と link-local を，HGW の表示や Router Solicitation のキャプチャなどから確認します。LAN 側の MAC を流用したり，link-local を推測したりしないでください。
+5. HGW の **WAN 側** MAC と link-local を，HGW の表示や Router Solicitation のキャプチャなどから確認します。LAN 側の MAC を流用したり，link-local を推測したりしないでください。確認した XG-100NE では WAN の link-local は WAN MAC の EUI-64 でした（設定例も同じ関係です）。手がかりにはなりますが，実機の値で確認してください。
 
 ONU 側は FIB 0・`accept_rtadv`，HGW 側は指定 FIB・`-accept_rtadv` とし，両方で link-local が有効になっている必要があります。`net.inet6.ip6.forwarding=1`，`net.inet6.ip6.rfc6204w3=0`，`net.add_addr_allfibs=0` が前提です。Playbook はインタフェースの存在とこれらの sysctl を検査しますが，インタフェースの FIB 配置・RA 設定は自動変更しません。
 
