@@ -1,0 +1,9 @@
+/inventory.yml
+/.ansible/
+/.venv/
+__pycache__/
+*.retry
+*.pcap
+*.pcapng
+*.lease6
+*.secret.*

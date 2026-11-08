@@ -1,0 +1,6 @@
+# {{ ansible_managed }}
+# RA toward the HGW, mirroring what the NGN sends on the line (captured
+# 2026-10-31): managed + other flags, no prefix, router lifetime 1800 s,
+# reachable 300000 ms, retrans 10000 ms, hop limit 64, MTU 1500.
+{{ flets_direct_line.hgw_interface }}:\
+	:raflags="mo":rltime#1800:rtime#300000:rtrtime#10000:chlim#64:mtu#1500:noifprefix:

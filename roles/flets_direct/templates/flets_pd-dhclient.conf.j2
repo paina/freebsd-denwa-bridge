@@ -1,0 +1,25 @@
+# {{ ansible_managed }}
+# ISC dhclient, IPv6 prefix delegation only (started with -6 -P -D LL).
+# The NGN answers in about 20 ms; keep retrying at boot until the line is up.
+timeout 60;
+retry 60;
+# Ask for what the HGW asks its upstream for (its Request on the prototype,
+# 2026-10-31: DNS servers, domain search, SIP server addresses, SNTP servers,
+# vendor-specific info), so that the lease file records the NGN's values for
+# Kea to repeat toward the HGW. The NGN ignores Information-request, so this
+# is the only way to read them from this host. Code 56 (RFC 5908) has no
+# name in ISC dhclient and is asked for alongside, and so is the DS-Lite
+# AFTR name (64) in case the VNE announces it this way.
+option dhcp6.ntp-server code 56 = string;
+request dhcp6.name-servers, dhcp6.domain-search, dhcp6.sip-servers-addresses,
+        dhcp6.sip-servers-names, dhcp6.sntp-servers, dhcp6.ntp-server,
+        dhcp6.vendor-opts, dhcp6.info-refresh-time, dhcp6.aftr-name;
+# The NGN hands out the HGW's phone provisioning (vendor-specific
+# information: the HGW's MAC, the phone numbers, the SIP domain, the
+# version-info server) only to a client whose vendor-class names that HGW,
+# i.e. the enterprise number and the HGW's WAN MAC as the HGW itself sends
+# them; without it the Reply to a Solicit/Request lacks SIP and SNTP too
+# (2026-11-01). ISC dhclient knows no dhcp6.vendor-class, so define it.
+{% set ent = '%08x' % (flets_direct_line.vendor_enterprise | default(210)) %}
+option dhcp6.vendor-class code 16 = string;
+send dhcp6.vendor-class {{ ent[0:2] }}:{{ ent[2:4] }}:{{ ent[4:6] }}:{{ ent[6:8] }}:00:06:{{ flets_direct_line.hgw_mac }};

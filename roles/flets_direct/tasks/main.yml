@@ -1,0 +1,196 @@
+---
+# ansible-lint -> --syntax-check -> --check --diff -> human approval -> apply
+- name: Require FreeBSD and the line's configuration
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.system == 'FreeBSD'
+      - flets_direct_line.onu_interface is defined
+      - flets_direct_line.hgw_interface is defined
+      - flets_direct_line.hgw_fib is defined
+      - flets_direct_line.hgw_gateway is defined
+      - flets_direct_line.hgw_mac is defined
+    fail_msg: Configure flets_direct_line as shown in inventory.example.yml.
+    quiet: true
+
+- name: Validate the line's interfaces and identifiers
+  ansible.builtin.assert:
+    that:
+      - flets_direct_line.onu_interface in ansible_facts.interfaces
+      - flets_direct_line.hgw_interface in ansible_facts.interfaces
+      - flets_direct_line.onu_interface != flets_direct_line.hgw_interface
+      - flets_direct_line.onu_interface is match('^[a-zA-Z0-9_.]+$')
+      - flets_direct_line.hgw_interface is match('^[a-zA-Z0-9_.]+$')
+      - flets_direct_line.hgw_fib | int > 0
+      - flets_direct_line.hgw_gateway is match('^fe80:[0-9a-fA-F:]+$')
+      - flets_direct_line.hgw_mac is match('^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$')
+      - flets_direct_line.vendor_enterprise | default(210) | int > 0
+      - flets_direct_line.vendor_enterprise | default(210) | int <= 4294967295
+    fail_msg: Prepare two separate interfaces and use the HGW's WAN identifiers (see README.md).
+    quiet: true
+
+- name: Read IPv6 forwarding and FIB prerequisites
+  ansible.builtin.command: sysctl -n net.fibs net.inet6.ip6.forwarding net.inet6.ip6.rfc6204w3 net.add_addr_allfibs
+  register: flets_direct_kernel
+  changed_when: false
+  check_mode: false
+
+- name: Require the network prerequisites before installing services
+  ansible.builtin.assert:
+    that:
+      - flets_direct_kernel.stdout_lines[0] | int > flets_direct_line.hgw_fib | int
+      - flets_direct_kernel.stdout_lines[1:] == ['1', '0', '0']
+    fail_msg: Prepare the IPv6 forwarding and FIB settings described in README.md first.
+    quiet: true
+
+# --- IPv4 / ARP passthrough between the ONU and the HGW (ng_etf) ---
+- name: Load the netgraph modules at boot
+  community.general.sysrc:
+    name: kld_list
+    value: "{{ item }}"
+    state: value_present
+  loop: [ng_ether, ng_etf]
+
+- name: Install the passthrough service
+  ansible.builtin.template:
+    src: flets_passthrough.sh.j2
+    dest: /usr/local/etc/rc.d/flets_passthrough
+    owner: root
+    group: wheel
+    mode: "0555"
+  notify: Restart the passthrough
+
+- name: Enable the passthrough service and name its interfaces
+  community.general.sysrc:
+    name: "{{ item.name }}"
+    value: "{{ item.value }}"
+  loop:
+    - { name: flets_passthrough_enable, value: "YES" }
+    - { name: flets_passthrough_onu, value: "{{ flets_direct_line.onu_interface }}" }
+    - { name: flets_passthrough_hgw, value: "{{ flets_direct_line.hgw_interface }}" }
+  loop_control:
+    label: "{{ item.name }}"
+  notify: Restart the passthrough
+
+# --- RA toward the HGW, as the NGN sends it: M/O set, no prefix ---
+- name: Install the router advertisement configuration
+  ansible.builtin.template:
+    src: rtadvd.conf.j2
+    dest: /etc/rtadvd.conf
+    owner: root
+    group: wheel
+    mode: "0644"
+  notify: Restart rtadvd
+
+# rtadvd_fib / kea_fib: the HGW's link-local is reachable only in the FIB
+# its interface belongs to (connected routes go into that FIB alone), so
+# both daemons run under setfib(1) like the management services. rc.subr
+# applies <name>_fib to the plain `command` start only; rtadvd (base) and
+# kea (ports: start_precmd + keactrl) both start that way.
+- name: Enable rtadvd on the HGW interface only, in the HGW's FIB
+  community.general.sysrc:
+    name: "{{ item.name }}"
+    value: "{{ item.value }}"
+  loop:
+    - { name: rtadvd_enable, value: "YES" }
+    - { name: rtadvd_interfaces, value: "{{ flets_direct_line.hgw_interface }}" }
+    - { name: rtadvd_fib, value: "{{ flets_direct_line.hgw_fib }}" }
+  loop_control:
+    label: "{{ item.name }}"
+  notify: Restart rtadvd
+
+# --- DHCPv6-PD server toward the HGW (Kea) ---
+# Only the package, keactrl and rc.conf here: kea-dhcp6.conf itself is
+# rendered by flets_pd's apply (below) from the base file, because the
+# HGW's prefix and the options follow what the NGN delegates.
+- name: Install Kea and the ISC DHCPv6 client
+  community.general.pkgng:
+    name: "{{ flets_direct_packages }}"
+    state: present
+
+# keactrl.conf comes with the package; in check mode it may not exist yet.
+- name: Look for keactrl.conf
+  ansible.builtin.stat:
+    path: "{{ flets_direct_keactrl_conf }}"
+  register: flets_direct_keactrl
+
+- name: Run only the DHCPv6 server of Kea
+  ansible.builtin.lineinfile:
+    path: "{{ flets_direct_keactrl_conf }}"
+    regexp: "^{{ item.key }}="
+    line: "{{ item.key }}={{ item.value }}"
+  loop:
+    - { key: dhcp4, value: "no" }
+    - { key: dhcp6, value: "yes" }
+    - { key: dhcp_ddns, value: "no" }
+    - { key: ctrl_agent, value: "no" }
+    - { key: netconf, value: "no" }
+  loop_control:
+    label: "{{ item.key }}"
+  when: flets_direct_keactrl.stat.exists or not ansible_check_mode
+  notify: Restart Kea
+
+- name: Enable Kea in the HGW's FIB (see rtadvd above)
+  community.general.sysrc:
+    name: "{{ item.name }}"
+    value: "{{ item.value }}"
+  loop:
+    - { name: kea_enable, value: "YES" }
+    - { name: kea_fib, value: "{{ flets_direct_line.hgw_fib }}" }
+  loop_control:
+    label: "{{ item.name }}"
+  notify: Restart Kea
+
+# --- DHCPv6-PD client toward the NGN (ISC dhclient; see README.md).
+# Its hook hands the delegated prefix and options to `apply`, which derives the HGW's
+# prefix, renders / checks / reloads Kea and routes the prefix to the HGW.
+# Any changed file restarts the client, whose BOUND6 runs apply again, so
+# the Kea configuration follows this role's changes too.
+- name: Create the PD client's configuration directory
+  ansible.builtin.file:
+    path: "{{ flets_direct_confdir }}"
+    state: directory
+    owner: root
+    group: wheel
+    mode: "0755"
+
+- name: Install the PD client's configuration, hook, apply and render, Kea's base file and the service
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    owner: root
+    group: wheel
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: flets_pd-dhclient.conf.j2, dest: "{{ flets_direct_confdir }}/dhclient.conf", mode: "0644" }
+    - { src: flets_pd.conf.j2, dest: "{{ flets_direct_confdir }}/flets_pd.conf", mode: "0644" }
+    - { src: flets_pd-hook.sh.j2, dest: "{{ flets_direct_confdir }}/hook.sh", mode: "0555" }
+    - { src: flets_pd-apply.sh.j2, dest: "{{ flets_direct_confdir }}/apply", mode: "0555" }
+    - { src: flets_pd-render.py.j2, dest: "{{ flets_direct_confdir }}/render", mode: "0555" }
+    - { src: kea-dhcp6.base.json.j2, dest: "{{ flets_direct_kea_base }}", mode: "0644" }
+    - { src: flets_pd.sh.j2, dest: /usr/local/etc/rc.d/flets_pd, mode: "0555" }
+  loop_control:
+    label: "{{ item.dest }}"
+  notify: Restart the PD client
+
+- name: Enable the PD client on the ONU interface
+  community.general.sysrc:
+    name: "{{ item.name }}"
+    value: "{{ item.value }}"
+  loop:
+    - { name: flets_pd_enable, value: "YES" }
+    - { name: flets_pd_fib, value: "0" }
+    - { name: flets_pd_interface, value: "{{ flets_direct_line.onu_interface }}" }
+  loop_control:
+    label: "{{ item.name }}"
+  notify: Restart the PD client
+
+# The NGN router is learned from the RAs (NDP cache), not from the DHCPv6
+# client, so apply looks at it every minute: on FLET'S the router usually
+# changes together with the prefix, and the prefix is then re-acquired at
+# once. cron runs in FIB 0, where the ONU interface is.
+- name: Check the NGN router every minute
+  ansible.builtin.cron:
+    name: flets_pd router check
+    cron_file: flets_pd
+    user: root
+    job: "setfib 0 {{ flets_direct_confdir }}/apply --router"

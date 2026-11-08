@@ -1,0 +1,2 @@
+# Japanese prose and configuration paths do not use an 80-column limit.
+MD013: false

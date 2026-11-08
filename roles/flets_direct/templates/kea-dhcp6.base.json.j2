@@ -1,0 +1,30 @@
+{#- {{ ansible_managed }}: the static part of Kea's DHCPv6 configuration toward
+    the HGW (README.md). flets_pd's apply/render adds the subnet's
+    prefix, the PD pool and the options the NGN hands this host (DNS, domain
+    search, SNTP, SIP and vendor sub-options) and installs the result as kea-dhcp6.conf; this file alone
+    is not a valid Kea configuration. kea_extra_options (host_vars) are the
+    static options to add on top, e.g. SIP or vendor ones. Plain JSON, no
+    comments: render reads it with Python's json. #}
+{
+  "Dhcp6": {
+    "interfaces-config": { "interfaces": [ "{{ flets_direct_line.hgw_interface }}" ] },
+    "lease-database": { "type": "memfile", "persist": true },
+    "renew-timer": 7200,
+    "rebind-timer": 10800,
+    "preferred-lifetime": 12600,
+    "valid-lifetime": 14400,
+    "option-data": {{ flets_direct_line.kea_extra_options | default([]) | to_json }},
+    "subnet6": [
+      {
+        "id": 1,
+        "interface": "{{ flets_direct_line.hgw_interface }}",
+        "rapid-commit": true{% if flets_direct_line.hgw_duid is defined %},
+        "reservations": [ { "duid": "{{ flets_direct_line.hgw_duid }}", "prefixes": [] } ]{% endif %}
+
+      }
+    ],
+    "loggers": [
+      { "name": "kea-dhcp6", "output-options": [ { "output": "syslog" } ], "severity": "INFO" }
+    ]
+  }
+}

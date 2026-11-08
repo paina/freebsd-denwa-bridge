@@ -1,0 +1,14 @@
+# {{ ansible_managed }}
+# Sourced by apply. Optional expected values only detect changes; the
+# delegated prefix and the NGN router learned at runtime take precedence.
+onu_if={{ flets_direct_line.onu_interface | quote }}
+hgw_if={{ flets_direct_line.hgw_interface | quote }}
+hgw_fib={{ flets_direct_line.hgw_fib | string | quote }}
+hgw_gw={{ flets_direct_line.hgw_gateway | quote }}
+hgw_len={{ flets_direct_line.hgw_prefix_len | default(60) | string | quote }}
+expected_prefix={{ flets_direct_line.pd_prefix | default('') | quote }}
+expected_router={{ flets_direct_line.ngn_gateway | default('') | quote }}
+vendor_enterprise={{ flets_direct_line.vendor_enterprise | default(210) | string | quote }}
+kea_base={{ flets_direct_kea_base | quote }}
+kea_conf={{ flets_direct_kea_conf | quote }}
+state={{ flets_direct_state | quote }}

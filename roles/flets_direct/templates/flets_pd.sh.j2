@@ -1,0 +1,48 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# DHCPv6-PD client toward the NGN on the ONU-facing interface (ISC dhclient,
+# DUID-LL as the NGN requires). It keeps the delegation of our /56 alive; the
+# hook derives the HGW prefix and updates Kea and the routes.
+# Stopping kills the client without releasing the lease, so the NGN keeps
+# routing the /56 to us until the lease expires or we renew it.
+#
+# PROVIDE: flets_pd
+# REQUIRE: netif flets_passthrough
+# KEYWORD: nojail
+
+. /etc/rc.subr
+
+name=flets_pd
+rcvar=flets_pd_enable
+desc="DHCPv6-PD client toward the NGN"
+
+load_rc_config $name
+: "${flets_pd_enable:=NO}"
+: "${flets_pd_interface:=}"
+: "${flets_pd_confdir:={{ flets_direct_confdir }}}"
+
+pidfile=/var/run/${name}.pid
+command=/usr/local/sbin/dhclient
+command_args="-6 -P -D LL -nw -q -cf ${flets_pd_confdir}/dhclient.conf -lf /var/db/${name}.lease6 -pf ${pidfile} -sf ${flets_pd_confdir}/hook.sh ${flets_pd_interface}"
+start_precmd="${name}_precmd"
+
+flets_pd_precmd()
+{
+	if [ -z "$flets_pd_interface" ]; then
+		err 1 "flets_pd_interface must be set"
+	fi
+	# dhclient binds to the interface's link-local address and dies while
+	# that is still tentative (DAD right after netif brought the interface
+	# up: "Can't bind to dhcp address", seen on the first start). Wait for
+	# DAD to finish, at most 10 s.
+	_n=0
+	while ifconfig "$flets_pd_interface" inet6 2>/dev/null | grep -q tentative; do
+		if [ "$_n" -ge 10 ]; then
+			break
+		fi
+		_n=$((_n + 1))
+		sleep 1
+	done
+}
+
+run_rc_command "$1"

@@ -1,0 +1,204 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# Follow the delegated prefix and NGN router (see README.md):
+#
+#  - the NGN router, i.e. the next hop: the router-flagged neighbor on the
+#    ONU interface (the sender of the RAs, as the kernel's NDP cache has
+#    it). FIB <hgw_fib>'s default (what the HGW sends) points at it.
+#  - the delegated prefix: the HGW gets its last /<hgw_len> through Kea,
+#    and FIB 0 routes that prefix to the HGW.
+#
+#   apply DELEGATED_PREFIX [DNS] [SEARCH] [SNTP] [SIP] [VENDOR]
+#       from the DHCPv6 client's hook (any client will do; lists are
+#       space-separated, VENDOR the vendor-specific sub-options as ISC
+#       prints them, colon-hex TLVs): both parts.
+#   apply --router
+#       from cron: the router part only. When the router changed, the PD
+#       client is restarted so that the prefix is re-acquired at once (on
+#       FLET'S the prefix usually changes together with the router).
+#
+# Kea's configuration is rendered from the base file every time and only
+# installed, checked and reloaded when it differs from the running one;
+# routes are touched only when they are missing or point elsewhere. The
+# two callers are serialized with lockf(1).
+set -u
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
+if [ -z "${FLETS_PD_LOCKED:-}" ]; then
+	FLETS_PD_LOCKED=1 exec lockf -t 60 /var/run/flets_pd.apply.lock "$0" "$@"
+fi
+confdir="{{ flets_direct_confdir }}"
+# Set by flets_pd.conf (Ansible).
+onu_if='' hgw_if='' hgw_fib='' hgw_gw='' hgw_len='' expected_prefix='' expected_router=''
+vendor_enterprise='' kea_base='' kea_conf='' state=''
+# shellcheck source=/dev/null
+. "$confdir/flets_pd.conf"
+
+log() { logger -p "daemon.$1" -t flets_pd "$2"; }
+
+# What the previous call did (st_*).
+st_delegated='' st_hgw_prefix='' st_router=''
+# shellcheck source=/dev/null
+[ -r "$state" ] && . "$state"
+
+save_state() {
+	cat > "$state" <<EOS
+st_delegated="$st_delegated"
+st_hgw_prefix="$st_hgw_prefix"
+st_router="$st_router"
+EOS
+}
+
+# set_route FIB GATEWAY DEST [-host]: add or repoint the route unless it is
+# already there with that gateway (route get prints "::" for default and the
+# covering prefix when no host route exists).
+set_route() {
+	fib=$1 gw=$2 dest=$3
+	shift 3
+	want=${dest%%/*}
+	[ "$dest" = default ] && want="::"
+	got=$(route -n get -inet6 -fib "$fib" "$@" "$dest" 2> /dev/null \
+	      | awk '$1 == "destination:" { d = $2 } $1 == "gateway:" { g = $2 } END { print d, g }')
+	[ "$got" = "$want $gw" ] && return 0
+	route -q -n add -inet6 -fib "$fib" "$@" "$dest" "$gw" > /dev/null 2>&1 \
+		|| route -q -n change -inet6 -fib "$fib" "$@" "$dest" "$gw" > /dev/null 2>&1 \
+		|| log err "cannot route $dest via $gw in FIB $fib"
+}
+
+# --- the NGN router ------------------------------------------------------
+# Candidates: neighbors on the ONU interface with the router flag (set by
+# their RAs), as "<state> <address>". One the kernel confirmed reachable
+# (state R) wins, the previous router first. Otherwise, or when there are
+# several (an old router lingers in the cache after a change), every
+# candidate is nudged so that NUD resolves it: a dead one disappears, a live
+# one turns R for the next run (cron, a minute later). Without any
+# candidate (nothing heard yet) the previous or the configured router is
+# used.
+routers() {
+	ndp -an | awk -v i="$onu_if" 'NF >= 6 && $3 == i && $6 == "R" { sub(/%.*/, "", $1); print $5, $1 }'
+}
+
+learn_router() {
+	cands=$(routers)
+	router=""
+	for c in $(echo "$cands" | awk '$1 == "R" { print $2 }'); do
+		if [ "$c" = "$st_router" ]; then
+			router=$c
+		fi
+		[ -n "$router" ] || router=$c
+	done
+	if [ -z "$router" ] || [ "$(echo "$cands" | grep -c .)" -ge 2 ]; then
+		for c in $(echo "$cands" | awk '{ print $2 }'); do
+			setfib 0 ping6 -q -c 1 -t 1 "$c%$onu_if" > /dev/null 2>&1 &
+		done
+	fi
+	[ -n "$router" ] || router=${st_router:-$(echo "$cands" | awk 'NR == 1 { print $2 }')}
+	[ -n "$router" ] || router=$expected_router
+}
+
+router_changed=no
+apply_router() {
+	learn_router
+	if [ -z "$router" ]; then
+		log err "no router on $onu_if: nothing heard and none configured"
+		return 1
+	fi
+	if [ "$router" != "$st_router" ]; then
+		router_changed=yes
+		if [ -n "$expected_router" ] && [ "$router" != "$expected_router" ]; then
+			log err "the NGN router on $onu_if is $router, not the configured $expected_router"
+		fi
+		log notice "NGN router on $onu_if: $router (was ${st_router:-unknown}); FIB $hgw_fib's default points at it"
+	fi
+	set_route "$hgw_fib" "$router%$onu_if" default
+	st_router=$router
+}
+
+# --- the delegated prefix --------------------------------------------------
+apply_prefix() {
+	delegated=$1 dns=$2 search=$3 sntp=$4 sip=$5 vendor=$6
+	hgw_prefix=$(python3 -c '
+import ipaddress, sys
+n = ipaddress.ip_network(sys.argv[1], strict=False)
+length = int(sys.argv[2])
+if n.version != 6 or not n.prefixlen < length <= 64:
+    raise ValueError("HGW prefix must be longer than the delegation and at most /64")
+print(ipaddress.IPv6Network((int(n.broadcast_address) - (1 << (128 - length)) + 1, length)))' "$delegated" "$hgw_len") || {
+		log err "cannot derive a /$hgw_len for the HGW from $delegated"
+		return 1
+	}
+	if [ -n "$expected_prefix" ] && [ "$delegated" != "$expected_prefix" ]; then
+		log err "the NGN delegates $delegated, not the configured $expected_prefix: check any separately configured static addresses"
+	fi
+
+	# Kea: render, compare, check, install, reload (or start, e.g. on a fresh host).
+	tmp=$(mktemp "$kea_conf.XXXXXX") || return 1
+	if ! "$confdir/render" "$kea_base" "$hgw_prefix" "$dns" "$search" "$sntp" "$sip" "$vendor_enterprise" "$vendor" > "$tmp"; then
+		log err "rendering the Kea configuration for $hgw_prefix failed"
+		rm -f "$tmp"
+		return 1
+	fi
+	if cmp -s "$tmp" "$kea_conf"; then
+		rm -f "$tmp"
+	else
+		if ! kea-dhcp6 -t "$tmp" > /dev/null 2>&1; then
+			log err "the Kea configuration for $hgw_prefix does not validate; keeping the old one"
+			rm -f "$tmp"
+			return 1
+		fi
+		chmod 600 "$tmp" && mv "$tmp" "$kea_conf"
+		if pgrep -q -f '^/usr/local/sbin/kea-dhcp6 '; then
+			service kea reload > /dev/null 2>&1 || log err "reloading Kea failed"
+		else
+			service kea start > /dev/null 2>&1 || log err "starting Kea failed"
+		fi
+		log notice "Kea reconfigured: HGW prefix $hgw_prefix out of $delegated, dns [$dns], search [$search], sntp [$sntp], sip [$sip], vendor [{% raw %}${#vendor}{% endraw %} chars]"
+	fi
+
+	# The route to the HGW's prefix in FIB 0 (the ONU side's table). A moved
+	# prefix takes its old route away.
+	if [ -n "$st_hgw_prefix" ] && [ "$st_hgw_prefix" != "$hgw_prefix" ]; then
+		route -q -n delete -inet6 -fib 0 "$st_hgw_prefix" > /dev/null 2>&1
+		log notice "route to the old HGW prefix $st_hgw_prefix removed"
+	fi
+	set_route 0 "$hgw_gw%$hgw_if" "$hgw_prefix"
+
+	# Drop unused parts of the delegation instead of returning them via a
+	# default route. Any separately configured, more-specific routes win.
+	if [ -n "$st_delegated" ] && [ "$st_delegated" != "$delegated" ]; then
+		route -q -n delete -inet6 -fib 0 "$st_delegated" > /dev/null 2>&1
+		log notice "blackhole for the old delegation $st_delegated removed"
+	fi
+	got=$(route -n get -inet6 -fib 0 "$delegated" 2> /dev/null \
+	      | awk '$1 == "destination:" { d = $2 } $1 == "flags:" && $2 ~ /BLACKHOLE/ { b = "blackhole" } END { print d, b }')
+	if [ "$got" != "${delegated%%/*} blackhole" ]; then
+		route -q -n add -inet6 -fib 0 "$delegated" ::1 -blackhole > /dev/null 2>&1 \
+			|| route -q -n change -inet6 -fib 0 "$delegated" ::1 -blackhole > /dev/null 2>&1 \
+			|| log err "cannot blackhole the rest of $delegated in FIB 0"
+	fi
+	st_delegated=$delegated
+	st_hgw_prefix=$hgw_prefix
+}
+
+case "${1:-}" in
+--router)
+	prev_router=$st_router
+	apply_router
+	save_state
+	if [ "$router_changed" = yes ] && [ -n "$prev_router" ]; then
+		log notice "re-acquiring the prefix from the new router: restarting the PD client"
+		service flets_pd restart > /dev/null 2>&1 || log err "restarting the PD client failed"
+	fi
+	;;
+"")
+	echo "usage: apply DELEGATED_PREFIX [DNS] [SEARCH] [SNTP] [SIP] [VENDOR] | apply --router" >&2
+	exit 64
+	;;
+*)
+	apply_router
+	apply_prefix "$1" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}"
+	rc=$?
+	save_state
+	exit $rc
+	;;
+esac
+exit 0

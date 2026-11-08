@@ -1,0 +1,20 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# dhclient script hook of flets_pd: hands what the NGN delegated to apply
+# (the HGW's prefix, Kea, the route) and logs the lease events. ISC dhclient
+# exports the prefix as new_ip6_prefix and the options as new_dhcp6_*; a
+# different client needs only this file changed.
+case "${reason:-}" in
+BOUND6|RENEW6|REBIND6)
+	if [ -n "${new_ip6_prefix:-}" ]; then
+		{{ flets_direct_confdir }}/apply "$new_ip6_prefix" "${new_dhcp6_name_servers:-}" \
+		    "${new_dhcp6_domain_search:-}" "${new_dhcp6_sntp_servers:-}" \
+		    "${new_dhcp6_sip_servers_addresses:-}" \
+		    "${new_vsio_unknown_{{ flets_direct_line.vendor_enterprise | default(210) }}:-}"
+	fi
+	;;
+EXPIRE6|RELEASE6|STOP6|DEPREF6)
+	/usr/bin/logger -p daemon.warning -t flets_pd "$reason: ${old_ip6_prefix:-?}"
+	;;
+esac
+exit 0
