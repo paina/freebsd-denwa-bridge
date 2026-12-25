@@ -133,3 +133,7 @@ HGW の画面で `/60` の取得と電話の登録状態を確認し，通常の
 - BGP，EtherIP，ルータ自身の固定 IPv6 アドレス，管理ネットワーク，アカウントは管理しません。プレフィクス変更時に追従するのは HGW の委譲・関連経路・Kea 設定です。
 
 ローカルのテンプレート検証は `python3 -m unittest discover -s tests -v` で実行できます（Jinja2，PyYAML，shellcheck が必要です）。FreeBSD の netgraph や実回線の代わりになるテストではありません。
+
+## ライセンス
+
+BSD 2-Clause License（[LICENSE](LICENSE)）。
